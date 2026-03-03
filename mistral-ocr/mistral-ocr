@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""
+mistral-ocr — wrapper around the Mistral OCR API (mistral-ocr-latest)
+
+Usage:
+  mistral-ocr <file_or_url> [options]
+
+Options:
+  -o, --output <path>       Write output to file instead of stdout
+  --json                    Output raw API JSON response
+  --table-format <fmt>      Table format: markdown (default), html, none
+  --images <mode>           How to handle extracted images:
+                              embed   - replace placeholders with base64 data URIs (default)
+                              save    - save images as sidecar files beside --output
+                              strip   - remove image placeholders entirely
+  --include-header          Include headers as a separate block at the top
+  --include-footer          Include footers as a separate block at the bottom
+  --pages <range>           Page range to extract, e.g. "1-5" or "2,4,7"
+  -v, --verbose             Print progress and usage info to stderr
+"""
+
+import argparse
+import base64
+import json
+import mimetypes
+import os
+import re
+import sys
+import urllib.request
+from pathlib import Path
+
+
+API_URL = "https://api.mistral.ai/v1/ocr"
+MODEL   = "mistral-ocr-latest"
+
+
+# ─── helpers ──────────────────────────────────────────────────────────────────
+
+def eprint(*args, **kwargs):
+    print(*args, file=sys.stderr, **kwargs)
+
+
+def get_api_key() -> str:
+    key = os.environ.get("MISTRAL_API_KEY", "")
+    if not key:
+        sys.exit("Error: MISTRAL_API_KEY is not set in the environment.")
+    return key
+
+
+def load_file_as_base64(path: Path) -> tuple[str, str]:
+    """Return (mime_type, base64_data) for a local file."""
+    mime, _ = mimetypes.guess_type(str(path))
+    if mime is None:
+        suffix = path.suffix.lower()
+        mime = {
+            ".pdf":  "application/pdf",
+            ".png":  "image/png",
+            ".jpg":  "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".avif": "image/avif",
+            ".webp": "image/webp",
+            ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }.get(suffix, "application/octet-stream")
+    data = base64.b64encode(path.read_bytes()).decode()
+    return mime, data
+
+
+def is_image_mime(mime: str) -> bool:
+    return mime.startswith("image/")
+
+
+def parse_page_range(spec: str, total: int) -> set[int]:
+    """Parse "1-5" or "2,4,7" into a set of 1-based page indices."""
+    pages = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = part.split("-", 1)
+            pages.update(range(int(a), int(b) + 1))
+        else:
+            pages.add(int(part))
+    return pages
+
+
+# ─── API call ─────────────────────────────────────────────────────────────────
+
+def call_ocr_api(
+    source: str,
+    is_url: bool,
+    is_image: bool,
+    table_format: str,
+    include_image_base64: bool,
+    extract_header: bool,
+    extract_footer: bool,
+    api_key: str,
+) -> dict:
+    if is_url:
+        doc_type = "image_url" if is_image else "document_url"
+        document = {"type": doc_type, doc_type: source}
+    else:
+        # source is already a data URI string
+        doc_type = "image_url" if is_image else "document_url"
+        document = {"type": doc_type, doc_type: source}
+
+    payload = {
+        "model": MODEL,
+        "document": document,
+        "include_image_base64": include_image_base64,
+    }
+
+    if table_format != "none":
+        payload["table_format"] = table_format
+
+    if extract_header:
+        payload["extract_header"] = True
+    if extract_footer:
+        payload["extract_footer"] = True
+
+    body = json.dumps(payload).encode()
+    req  = urllib.request.Request(
+        API_URL,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type":  "application/json",
+            "Accept":        "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        body_text = e.read().decode(errors="replace")
+        sys.exit(f"API error {e.code}: {body_text}")
+
+
+# ─── output assembly ──────────────────────────────────────────────────────────
+
+def resolve_images_embed(markdown: str, images: list[dict]) -> str:
+    """Replace ![img-X.ext](img-X.ext) placeholders with base64 data URIs."""
+    img_map = {img["id"]: img for img in images}
+    def replacer(m):
+        alt, ref = m.group(1), m.group(2)
+        img = img_map.get(ref)
+        if img and img.get("image_base64"):
+            mime, _ = mimetypes.guess_type(ref)
+            mime = mime or "image/jpeg"
+            return f"![{alt}](data:{mime};base64,{img['image_base64']})"
+        return m.group(0)  # leave as-is if no data
+    return re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", replacer, markdown)
+
+
+def resolve_images_save(markdown: str, images: list[dict], out_dir: Path, page_idx: int) -> str:
+    """Save images as files in out_dir and keep relative references in markdown."""
+    img_map = {img["id"]: img for img in images}
+    def replacer(m):
+        alt, ref = m.group(1), m.group(2)
+        img = img_map.get(ref)
+        if img and img.get("image_base64"):
+            dest = out_dir / f"p{page_idx:03d}_{ref}"
+            dest.write_bytes(base64.b64decode(img["image_base64"]))
+            return f"![{alt}]({dest.name})"
+        return m.group(0)
+    return re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", replacer, markdown)
+
+
+def strip_images(markdown: str) -> str:
+    return re.sub(r"!\[[^\]]*\]\([^)]+\)\n?", "", markdown)
+
+
+def assemble_markdown(
+    response: dict,
+    image_mode: str,
+    out_dir: Path | None,
+    include_header: bool,
+    include_footer: bool,
+    page_filter: set[int] | None,
+) -> str:
+    pages = sorted(response.get("pages", []), key=lambda p: p["index"])
+
+    parts = []
+    for page in pages:
+        idx = page["index"]
+        if page_filter and idx not in page_filter:
+            continue
+
+        images  = page.get("images", [])
+        md      = page.get("markdown", "")
+        header  = page.get("header", "")
+        footer  = page.get("footer", "")
+
+        # Optionally prepend header/footer blocks
+        if include_header and header:
+            md = f"<!-- header -->\n{header}\n\n<!-- /header -->\n\n" + md
+        if include_footer and footer:
+            md = md + f"\n\n<!-- footer -->\n{footer}\n<!-- /footer -->"
+
+        # Handle images
+        if image_mode == "embed":
+            md = resolve_images_embed(md, images)
+        elif image_mode == "save" and out_dir:
+            md = resolve_images_save(md, images, out_dir, idx)
+        elif image_mode == "strip":
+            md = strip_images(md)
+
+        parts.append(md.strip())
+
+    return "\n\n---\n\n".join(parts)
+
+
+# ─── main ─────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="OCR a file or URL using Mistral's mistral-ocr-latest model.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("source", help="Local file path or public URL")
+    parser.add_argument("-o", "--output", help="Write output to this file")
+    parser.add_argument("--json", action="store_true", dest="raw_json",
+                        help="Output raw API JSON")
+    parser.add_argument("--table-format", default="markdown",
+                        choices=["markdown", "html", "none"],
+                        help="Table output format (default: markdown)")
+    parser.add_argument("--images", default="embed",
+                        choices=["embed", "save", "strip"],
+                        help="How to handle extracted images (default: embed)")
+    parser.add_argument("--include-header", action="store_true",
+                        help="Include page headers as separate blocks")
+    parser.add_argument("--include-footer", action="store_true",
+                        help="Include page footers as separate blocks")
+    parser.add_argument("--pages", default=None,
+                        help="Page range, e.g. '1-5' or '2,4,7'")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    api_key = get_api_key()
+
+    # ── determine source type ──────────────────────────────────────────────
+    src = args.source
+    is_url   = src.startswith("http://") or src.startswith("https://")
+    is_image = False
+
+    if is_url:
+        # guess type from URL path
+        mime, _ = mimetypes.guess_type(src.split("?")[0])
+        is_image = is_image_mime(mime or "")
+        source_arg = src
+        if args.verbose:
+            eprint(f"Source: URL ({'image' if is_image else 'document'})")
+    else:
+        path = Path(src).expanduser().resolve()
+        if not path.exists():
+            sys.exit(f"Error: file not found: {path}")
+        mime, b64 = load_file_as_base64(path)
+        is_image   = is_image_mime(mime)
+        source_arg = f"data:{mime};base64,{b64}"
+        if args.verbose:
+            eprint(f"Source: {path} ({mime}, {path.stat().st_size / 1024:.1f} KB)")
+
+    # ── call API ──────────────────────────────────────────────────────────
+    include_b64 = args.images in ("embed", "save")
+
+    if args.verbose:
+        eprint(f"Calling {MODEL} (table_format={args.table_format}, images={args.images}) ...")
+
+    response = call_ocr_api(
+        source=source_arg,
+        is_url=is_url,
+        is_image=is_image,
+        table_format=args.table_format,
+        include_image_base64=include_b64,
+        extract_header=args.include_header,
+        extract_footer=args.include_footer,
+        api_key=api_key,
+    )
+
+    if args.verbose:
+        usage = response.get("usage_info", {})
+        eprint(f"Done. Pages processed: {usage.get('pages_processed', '?')}")
+
+    # ── format output ─────────────────────────────────────────────────────
+    if args.raw_json:
+        out_text = json.dumps(response, indent=2, ensure_ascii=False)
+    else:
+        out_dir = Path(args.output).parent if args.output else Path(".")
+        page_filter = parse_page_range(args.pages, 9999) if args.pages else None
+        out_text = assemble_markdown(
+            response,
+            image_mode=args.images,
+            out_dir=out_dir,
+            include_header=args.include_header,
+            include_footer=args.include_footer,
+            page_filter=page_filter,
+        )
+
+    # ── write output ──────────────────────────────────────────────────────
+    if args.output:
+        Path(args.output).write_text(out_text, encoding="utf-8")
+        if args.verbose:
+            eprint(f"Written to: {args.output}")
+    else:
+        print(out_text)
+
+
+if __name__ == "__main__":
+    main()
